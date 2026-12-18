@@ -1,0 +1,86 @@
+name: Build and Push Docker Image
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      WIZ_CLIENT_ID: ${{ secrets.WIZ_CLIENT_ID }}
+      WIZ_CLIENT_SECRET: ${{ secrets.WIZ_CLIENT_SECRET }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Run Gulp build
+        run: npm run build
+
+      - name: Build and push latest Docker image
+        env:
+          REGISTRY: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.us-east-1.amazonaws.com
+          REPOSITORY: "prime-website"
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          cd dist
+          IMAGE_TAG=$REGISTRY/$REPOSITORY:${COMMIT_SHA}
+          echo "Building Docker image with tag $IMAGE_TAG"
+          docker build -t $IMAGE_TAG .
+
+      - name: Download Wiz CLI and Scan Image
+        id: scan
+        env:
+          REGISTRY: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.us-east-1.amazonaws.com
+          REPOSITORY: "prime-website"
+          COMMIT_SHA: ${{ github.sha }}
+          LEARNER_ID: ${{ secrets.LEARNER_ID }}
+          WIZ_DIR: ${{ github.workspace }}
+        run: |
+          mkdir -p $WIZ_DIR
+          cd $WIZ_DIR
+          curl -o wizcli https://downloads.wiz.io/v1/wizcli/latest/wizcli-linux-amd64 && chmod +x wizcli
+          IMAGE_TAG=$REGISTRY/$REPOSITORY:${COMMIT_SHA}
+          ./wizcli scan container-image $IMAGE_TAG --policies ${LEARNER_ID}-vuln-block
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/my-github-oidc-${{ secrets.LEARNER_ID }}
+          aws-region: us-east-1
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+        with:
+          registry: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.us-east-1.amazonaws.com
+
+      - name: Push the tagged Docker image
+        env:
+          REGISTRY: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.us-east-1.amazonaws.com
+          REPOSITORY: "prime-website"
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          IMAGE_TAG=$REGISTRY/$REPOSITORY:${COMMIT_SHA}
+          IMAGE_URI="${IMAGE_TAG}"
+          docker push $IMAGE_TAG
+
+      - name: Deploy new image to Amazon ECS Express Mode
+        if: github.ref == 'refs/heads/main'
+        run: |
+          aws ecs update-express-gateway-service \\
+            --service-arn ${{ secrets.ECS_EXPRESS_SERVICE_ARN }} \\
+            --primary-container image=$IMAGE_URI
